@@ -1,15 +1,25 @@
 import React, { useState, useCallback } from 'react';
 import { analyzeImageForRigging } from './services/geminiService';
-import { RiggingData, AppState, TelemetryData } from './types';
+import { RiggingData, AppState, TelemetryData, RenderSettings } from './types';
 import { RiggingDisplay } from './components/RiggingDisplay';
 import { ThreeStage } from './components/ThreeStage';
 import { TelemetryPanel } from './components/TelemetryPanel';
+import { CommsPanel } from './components/CommsPanel';
+import { SettingsPanel } from './components/SettingsPanel';
 
 const App = () => {
   const [appState, setAppState] = useState<AppState>(AppState.IDLE);
   const [riggingData, setRiggingData] = useState<RiggingData | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryData[]>([]);
   const [errorMsg, setErrorMsg] = useState<string>('');
+
+  // Visualization Settings State
+  const [renderSettings, setRenderSettings] = useState<RenderSettings>({
+    opacity: 1.0,
+    showWireframe: false,
+    showPoints: false,
+    smoothing: 0.1
+  });
 
   // Handle File Upload
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -74,7 +84,7 @@ const App = () => {
       {/* Header */}
       <header className="p-6 border-b border-neon-green/20 flex justify-between items-center backdrop-blur-md sticky top-0 z-50">
         <h1 className="text-2xl font-black tracking-[0.2em] italic">
-            NEURO_PUPPET<span className="text-white not-italic text-sm ml-2 font-normal opacity-50">// v0.9.3.b</span>
+            CANN.ON.AI<span className="text-white not-italic text-sm ml-2 font-normal opacity-50">// RIGS_SYS v1.0</span>
         </h1>
         <div className="flex gap-4 text-xs">
            <span className={`px-2 py-1 border ${appState === AppState.ACTIVE ? 'border-neon-green bg-neon-green/10 animate-pulse' : 'border-gray-700 text-gray-500'}`}>
@@ -155,15 +165,25 @@ const App = () => {
             <div className="absolute inset-0">
                 <ThreeStage 
                     riggingData={riggingData} 
+                    settings={renderSettings}
                     onStatsUpdate={handleStatsUpdate}
                 />
                 
-                {/* Control Overlay */}
-                <div className="absolute top-24 left-4 flex flex-col gap-2">
-                    <button onClick={reset} className="bg-black/50 border border-red-500 text-red-500 px-4 py-2 text-xs hover:bg-red-500 hover:text-black transition-colors">
+                {/* Visual Control Overlay */}
+                <div className="absolute top-24 left-4 flex flex-col gap-2 z-50">
+                    <button onClick={reset} className="bg-black/50 border border-red-500 text-red-500 px-4 py-2 text-xs hover:bg-red-500 hover:text-black transition-colors uppercase tracking-widest">
                         TERMINATE_LINK
                     </button>
                 </div>
+
+                {/* Comms Panel */}
+                <CommsPanel />
+                
+                {/* Runtime Controls */}
+                <SettingsPanel 
+                    settings={renderSettings} 
+                    onUpdate={setRenderSettings} 
+                />
 
                 <TelemetryPanel data={telemetry} />
             </div>

@@ -2,8 +2,8 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>NEURO_PUPPET // OMNI-RIG</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>CANN.ON.AI // RIGS SYSTEMS</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       tailwind.config = {
@@ -54,8 +54,24 @@
   }
 }
 </script>
+    <style>
+      /* Custom Scrollbar for Webkit */
+      ::-webkit-scrollbar {
+        width: 6px;
+      }
+      ::-webkit-scrollbar-track {
+        background: #050505;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: #00ff41;
+        border-radius: 3px;
+      }
+      ::-webkit-scrollbar-thumb:hover {
+        background: #00cc33;
+      }
+    </style>
   </head>
-  <body class="bg-cyber-black text-neon-green font-mono overflow-hidden">
-    <div id="root"></div>
+  <body class="bg-cyber-black text-neon-green font-mono overflow-hidden fixed inset-0">
+    <div id="root" class="w-full h-full overflow-hidden"></div>
   </body>
 </html>

@@ -28,4 +28,12 @@ export interface TelemetryData {
   latency: number;
   trackingConfidence: number;
   meshVertices: number;
+  timestamp: number;
+}
+
+export interface RenderSettings {
+  opacity: number;
+  showWireframe: boolean;
+  showPoints: boolean;
+  smoothing: number;
 }

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
-import { RiggingData } from '../types';
+import { RiggingData, RenderSettings } from '../types';
 
 declare global {
   interface Window {
@@ -11,11 +11,301 @@ declare global {
 
 interface ThreeStageProps {
   riggingData: RiggingData;
+  settings: RenderSettings;
   onStatsUpdate: (confidence: number) => void;
 }
 
-// Standard MediaPipe Face Mesh Triangulation (Indices)
-// A subset of the full tessellation to ensure a solid mask without ears/neck artifacts.
+// --- CORE COMPONENT ---
+export const ThreeStage: React.FC<ThreeStageProps> = ({ riggingData, settings, onStatsUpdate }) => {
+  // DOM Refs
+  const containerRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  
+  // Three.js Refs
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const mainMeshRef = useRef<THREE.Mesh | null>(null);
+  const wireframeMeshRef = useRef<THREE.Mesh | null>(null);
+  const pointsMeshRef = useRef<THREE.Points | null>(null);
+  
+  // Logic Refs
+  const isUVInitialized = useRef(false);
+
+  // 1. VISUAL SETTINGS EFFECT (Lightweight updates)
+  useEffect(() => {
+    if (mainMeshRef.current) {
+        const mat = mainMeshRef.current.material as THREE.MeshBasicMaterial;
+        mat.opacity = settings.opacity;
+    }
+    if (wireframeMeshRef.current) {
+        wireframeMeshRef.current.visible = settings.showWireframe;
+    }
+    if (pointsMeshRef.current) {
+        pointsMeshRef.current.visible = settings.showPoints;
+    }
+  }, [settings]);
+
+  // 2. SCENE INITIALIZATION & MEDIAPIPE LOOP (Heavy init)
+  useEffect(() => {
+    // Strict null checks to prevent spaghetti failures
+    if (!containerRef.current || !canvasRef.current || !videoRef.current) {
+        console.warn("ThreeStage: DOM elements not ready.");
+        return;
+    }
+
+    // --- SETUP SCENE ---
+    const width = containerRef.current.clientWidth;
+    const height = containerRef.current.clientHeight;
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(50, width / height, 0.1, 1000);
+    camera.position.z = 2.0; 
+
+    const renderer = new THREE.WebGLRenderer({ 
+        canvas: canvasRef.current, 
+        alpha: true,
+        antialias: true,
+        preserveDrawingBuffer: true
+    });
+    renderer.setSize(width, height);
+    renderer.setPixelRatio(window.devicePixelRatio);
+
+    sceneRef.current = scene;
+    rendererRef.current = renderer;
+
+    // --- BUILD MESHES ---
+    const geometry = createFaceGeometry(); // Helper function below
+    
+    // Main Texture Mesh
+    const texture = new THREE.TextureLoader().load(riggingData.rawImage);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.flipY = false;
+
+    const mainMaterial = new THREE.MeshBasicMaterial({ 
+        map: texture,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: settings.opacity,
+        depthTest: true,
+        depthWrite: true,
+    });
+    const mainMesh = new THREE.Mesh(geometry, mainMaterial);
+    setupMeshOrientation(mainMesh);
+    scene.add(mainMesh);
+    mainMeshRef.current = mainMesh;
+
+    // Wireframe Mesh
+    const wireframeMesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+        color: 0x00ff41,
+        wireframe: true,
+        transparent: true,
+        opacity: 0.3,
+        depthTest: false
+    }));
+    setupMeshOrientation(wireframeMesh);
+    wireframeMesh.scale.setScalar(1.01); // Prevent z-fighting
+    wireframeMesh.visible = settings.showWireframe;
+    scene.add(wireframeMesh);
+    wireframeMeshRef.current = wireframeMesh;
+
+    // Points Mesh
+    const pointsMesh = new THREE.Points(geometry, new THREE.PointsMaterial({
+        color: 0x00f3ff,
+        size: 0.02,
+        transparent: true,
+        opacity: 0.6,
+        depthTest: false
+    }));
+    setupMeshOrientation(pointsMesh);
+    pointsMesh.visible = settings.showPoints;
+    scene.add(pointsMesh);
+    pointsMeshRef.current = pointsMesh;
+
+    // --- UV MAPPING FUNCTION ---
+    const applyRiggedUVs = (landmarks: {x: number, y: number, z: number}[]) => {
+        if (isUVInitialized.current) return;
+        
+        const uvAttribute = geometry.attributes.uv;
+        const positions = landmarks; // MediaPipe landmarks are effectively the canonical pose here
+        const vertexCount = 468;
+
+        // Semantic anchors from RiggingData (Image space) and Mesh (3D space)
+        const anchors = getAnchors(riggingData, positions);
+
+        for (let i = 0; i < vertexCount; i++) {
+            const p = positions[i];
+            
+            // Attempt Barycentric Lock first (High precision)
+            const lockedUV = tryBarycentricLock(p, anchors);
+            
+            if (lockedUV) {
+                uvAttribute.setXY(i, lockedUV.x, lockedUV.y);
+            } else {
+                // Fallback to IDW (Smooth falloff)
+                const smoothUV = calculateIDW(p, anchors);
+                uvAttribute.setXY(i, smoothUV.x, smoothUV.y);
+            }
+        }
+        uvAttribute.needsUpdate = true;
+        isUVInitialized.current = true;
+        console.log("CANN.ON.AI // NEURAL RIG LOCKED");
+    };
+
+    // --- MEDIAPIPE HANDLER ---
+    const onResults = (results: any) => {
+      if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+        const landmarks = results.multiFaceLandmarks[0];
+        onStatsUpdate(1.0);
+        
+        // Lock UVs on first valid frame
+        if (!isUVInitialized.current) {
+            applyRiggedUVs(landmarks);
+        }
+
+        // Update Vertex Positions
+        const positions = geometry.attributes.position;
+        for (let i = 0; i < landmarks.length; i++) {
+            const lm = landmarks[i];
+            // Scale and center the face
+            const x = (lm.x - 0.5) * 3.0; 
+            const y = (lm.y - 0.5) * 2.5; 
+            const z = -lm.z * 2.5;        
+            positions.setXYZ(i, x, y, z);
+        }
+        positions.needsUpdate = true;
+        geometry.computeBoundingSphere();
+
+      } else {
+        onStatsUpdate(0);
+      }
+    };
+
+    // --- START LOOP ---
+    // Double check window objects
+    if(!window.FaceMesh || !window.Camera) {
+         console.error("MediaPipe libraries not loaded.");
+         return;
+    }
+
+    const faceMesh = new window.FaceMesh({locateFile: (file: string) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: true,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+    faceMesh.onResults(onResults);
+
+    const cameraUtils = new window.Camera(videoRef.current, {
+      onFrame: async () => {
+        if (videoRef.current) await faceMesh.send({image: videoRef.current});
+      },
+      width: 640,
+      height: 480
+    });
+    cameraUtils.start();
+
+    const animate = () => {
+      requestAnimationFrame(animate);
+      renderer.render(scene, camera);
+    };
+    animate();
+
+    return () => {
+      cameraUtils.stop();
+      faceMesh.close();
+      renderer.dispose();
+      geometry.dispose();
+    };
+  }, [riggingData]); // Only re-run if data changes, not settings
+
+  return (
+    <div className="relative w-full h-full bg-black overflow-hidden">
+      <video ref={videoRef} className="absolute top-0 left-0 w-px h-px opacity-0" playsInline muted />
+      <div ref={containerRef} className="w-full h-full flex items-center justify-center">
+        <canvas ref={canvasRef} className="block w-full h-full object-contain" />
+      </div>
+    </div>
+  );
+};
+
+// --- HELPERS & MATH ---
+
+const setupMeshOrientation = (mesh: THREE.Object3D) => {
+    mesh.rotation.x = Math.PI;
+    mesh.rotation.z = Math.PI;
+};
+
+const createFaceGeometry = () => {
+    const geometry = new THREE.BufferGeometry();
+    const vertexCount = 468;
+    geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertexCount * 3), 3));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(vertexCount * 2), 2));
+    geometry.setIndex(FACE_INDICES);
+    return geometry;
+};
+
+// Indices into 468-point mesh
+const ANCHOR_INDICES = { leftEye: 33, rightEye: 263, noseTip: 1, mouthCenter: 13, chin: 152, forehead: 10 };
+const ANCHOR_KEYS = ['leftEye', 'rightEye', 'noseTip', 'mouthCenter', 'chin', 'forehead'] as const;
+
+const getAnchors = (rigData: RiggingData, landmarks: any[]) => {
+    return ANCHOR_KEYS.map(k => ({
+        id: ANCHOR_INDICES[k],
+        pos3D: landmarks[ANCHOR_INDICES[k]],
+        pos2D: rigData[k]
+    }));
+};
+
+const TRIANGLES = [
+    [5, 0, 1], [0, 1, 2], [0, 2, 3], [1, 2, 3], [2, 3, 4] // Indices into anchors array
+];
+
+const tryBarycentricLock = (p: any, anchors: any[]) => {
+    for (const tri of TRIANGLES) {
+        const A = anchors[tri[0]];
+        const B = anchors[tri[1]];
+        const C = anchors[tri[2]];
+        const w = barycentric(p, A.pos3D, B.pos3D, C.pos3D);
+        
+        if (w && w.u >= -0.01 && w.v >= -0.01 && w.w >= -0.01) {
+            const x = A.pos2D.x * w.u + B.pos2D.x * w.v + C.pos2D.x * w.w;
+            const y = A.pos2D.y * w.u + B.pos2D.y * w.v + C.pos2D.y * w.w;
+            return { x, y };
+        }
+    }
+    return null;
+};
+
+const calculateIDW = (p: any, anchors: any[]) => {
+    let weightSum = 0, u = 0, v = 0;
+    anchors.forEach(anchor => {
+        const distSq = Math.pow(p.x - anchor.pos3D.x, 2) + Math.pow(p.y - anchor.pos3D.y, 2);
+        const weight = 1.0 / (Math.pow(distSq, 2) + 0.000001);
+        u += anchor.pos2D.x * weight;
+        v += anchor.pos2D.y * weight;
+        weightSum += weight;
+    });
+    return { x: u / weightSum, y: v / weightSum };
+};
+
+const barycentric = (p: {x:number, y:number}, a: {x:number, y:number}, b: {x:number, y:number}, c: {x:number, y:number}) => {
+    const v0x = b.x - a.x, v0y = b.y - a.y;
+    const v1x = c.x - a.x, v1y = c.y - a.y;
+    const v2x = p.x - a.x, v2y = p.y - a.y;
+    const d00 = v0x * v0x + v0y * v0y;
+    const d01 = v0x * v1x + v0y * v1y;
+    const d11 = v1x * v1x + v1y * v1y;
+    const denom = d00 * d11 - d01 * d01;
+    if (Math.abs(denom) < 0.0000001) return null;
+    const v = (d11 * (v2x * v0x + v2y * v0y) - d01 * (v2x * v1x + v2y * v1y)) / denom;
+    const w = (d00 * (v2x * v1x + v2y * v1y) - d01 * (v2x * v0x + v2y * v0y)) / denom;
+    const u = 1.0 - v - w;
+    return { u, v, w };
+};
+
+// --- MESH CONSTANTS ---
 const FACE_INDICES = [
   127, 34, 139, 11, 0, 37, 232, 231, 120, 72, 37, 39, 128, 121, 47, 232, 120, 231,
   233, 232, 128, 121, 128, 233, 230, 229, 118, 228, 31, 229, 31, 228, 226, 119, 225, 31,
@@ -42,242 +332,3 @@ const FACE_INDICES = [
   160, 145, 161, 161, 246, 33, 33, 247, 246, 246, 133, 173, 173, 157, 158, 158, 159, 145,
   153, 158, 159, 153, 157, 158, 153, 153, 155, 133, 133, 173, 157, 154, 155, 153, 153, 157, 154
 ];
-
-export const ThreeStage: React.FC<ThreeStageProps> = ({ riggingData, onStatsUpdate }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  
-  const sceneRef = useRef<THREE.Scene | null>(null);
-  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
-  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
-  const meshRef = useRef<THREE.Mesh | null>(null);
-  
-  // Track if we've initialized UVs
-  const isUVInitialized = useRef(false);
-
-  // Define the Canonical Landmark Indices for our 6 Anchors
-  // These are the indices in the 468-point Face Mesh that correspond to the user's pins.
-  const ANCHOR_INDICES = {
-    leftEye: 33,
-    rightEye: 263,
-    noseTip: 1,
-    mouthCenter: 13,
-    chin: 152,
-    forehead: 10
-  };
-
-  useEffect(() => {
-    if (!containerRef.current || !canvasRef.current || !videoRef.current) return;
-
-    // --- 1. SETUP THREE.JS SCENE ---
-    const width = containerRef.current.clientWidth;
-    const height = containerRef.current.clientHeight;
-
-    const scene = new THREE.Scene();
-    
-    // Use a tighter FOV to match portrait webcam views
-    const camera = new THREE.PerspectiveCamera(50, width / height, 0.1, 1000);
-    camera.position.z = 2.0; 
-
-    const renderer = new THREE.WebGLRenderer({ 
-        canvas: canvasRef.current, 
-        alpha: true,
-        antialias: true,
-        preserveDrawingBuffer: true
-    });
-    renderer.setSize(width, height);
-    renderer.setPixelRatio(window.devicePixelRatio);
-
-    sceneRef.current = scene;
-    cameraRef.current = camera;
-    rendererRef.current = renderer;
-
-    // --- 2. CREATE FACE MESH GEOMETRY ---
-    // We create a BufferGeometry with 468 vertices.
-    const geometry = new THREE.BufferGeometry();
-    const vertexCount = 468;
-    
-    // Positions (Updated every frame)
-    const positions = new Float32Array(vertexCount * 3);
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    
-    // UVs (Calculated ONCE based on rigging)
-    const uvs = new Float32Array(vertexCount * 2);
-    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-    
-    // Indices (Topology)
-    geometry.setIndex(FACE_INDICES);
-
-    // --- 3. MATERIAL & TEXTURE ---
-    const textureLoader = new THREE.TextureLoader();
-    const texture = textureLoader.load(riggingData.rawImage);
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.flipY = false; // Important for FaceMesh UV mapping
-
-    // High fidelity basic material (unlit) so the image pops
-    const material = new THREE.MeshBasicMaterial({ 
-        map: texture,
-        side: THREE.DoubleSide,
-        transparent: true,
-        depthTest: false // Allow it to sit on top of everything
-    });
-
-    const mesh = new THREE.Mesh(geometry, material);
-    
-    // Slight adjustment to flip coordinate system if needed
-    // MediaPipe uses top-left 0,0. Three.js uses center.
-    mesh.rotation.x = Math.PI; 
-    mesh.rotation.z = Math.PI; 
-
-    scene.add(mesh);
-    meshRef.current = mesh;
-
-    // --- 4. BIO-RIGGING (Inverse Distance Weighting) ---
-    // This function calculates the static UVs for the whole face based on the 6 anchor points
-    const calculateRiggedUVs = (canonicalLandmarks: {x: number, y: number, z: number}[]) => {
-        if (isUVInitialized.current) return;
-
-        const anchors = [
-            { id: ANCHOR_INDICES.leftEye, pos: riggingData.leftEye },
-            { id: ANCHOR_INDICES.rightEye, pos: riggingData.rightEye },
-            { id: ANCHOR_INDICES.noseTip, pos: riggingData.noseTip },
-            { id: ANCHOR_INDICES.mouthCenter, pos: riggingData.mouthCenter },
-            { id: ANCHOR_INDICES.chin, pos: riggingData.chin },
-            { id: ANCHOR_INDICES.forehead, pos: riggingData.forehead }
-        ];
-
-        const uvAttribute = mesh.geometry.attributes.uv;
-
-        // For every vertex in the 468-point mesh...
-        for (let i = 0; i < vertexCount; i++) {
-            const vertexPos = canonicalLandmarks[i];
-            
-            let weightSum = 0;
-            let weightedU = 0;
-            let weightedV = 0;
-
-            // Calculate influence of each anchor point
-            anchors.forEach(anchor => {
-                const anchorPos3D = canonicalLandmarks[anchor.id];
-                
-                // Euclidean distance in Canonical 3D space
-                const dist = Math.sqrt(
-                    Math.pow(vertexPos.x - anchorPos3D.x, 2) + 
-                    Math.pow(vertexPos.y - anchorPos3D.y, 2) + 
-                    Math.pow(vertexPos.z - anchorPos3D.z, 2)
-                );
-
-                // Inverse Distance Weighting (Power 2.5 for organic falloff)
-                const weight = 1.0 / (Math.pow(dist, 2.5) + 0.00001);
-
-                weightedU += anchor.pos.x * weight;
-                weightedV += anchor.pos.y * weight;
-                weightSum += weight;
-            });
-
-            // Normalize weights
-            const finalU = weightedU / weightSum;
-            const finalV = weightedV / weightSum;
-
-            uvAttribute.setXY(i, finalU, finalV);
-        }
-
-        uvAttribute.needsUpdate = true;
-        isUVInitialized.current = true;
-    };
-
-
-    // --- 5. MEDIAPIPE LOOP ---
-    const onResults = (results: any) => {
-      if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
-        const landmarks = results.multiFaceLandmarks[0];
-        onStatsUpdate(1.0);
-        
-        // If first frame, rig the UVs using this geometry as the "Canonical" shape
-        if (!isUVInitialized.current) {
-            calculateRiggedUVs(landmarks);
-        }
-
-        if (meshRef.current) {
-            const positions = meshRef.current.geometry.attributes.position;
-            
-            // Map 468 landmarks to mesh vertices
-            for (let i = 0; i < landmarks.length; i++) {
-                const lm = landmarks[i];
-                // Convert normalized (0..1) to World Units
-                // Center is roughly 0.5, 0.5. 
-                // We scale by aspect ratio to preserve face shape.
-                const x = (lm.x - 0.5) * 2.5; // Scale X
-                const y = (lm.y - 0.5) * 2.5; // Scale Y
-                const z = -lm.z * 2.5;        // Scale Z (Depth)
-                
-                positions.setXYZ(i, x, y, z);
-            }
-            positions.needsUpdate = true;
-        }
-
-      } else {
-        onStatsUpdate(0);
-      }
-    };
-
-    const faceMesh = new window.FaceMesh({locateFile: (file: string) => {
-      return `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`;
-    }});
-
-    faceMesh.setOptions({
-      maxNumFaces: 1,
-      refineLandmarks: true,
-      minDetectionConfidence: 0.5,
-      minTrackingConfidence: 0.5
-    });
-
-    faceMesh.onResults(onResults);
-
-    const cameraUtils = new window.Camera(videoRef.current, {
-      onFrame: async () => {
-        if (videoRef.current) await faceMesh.send({image: videoRef.current});
-      },
-      width: 640,
-      height: 480
-    });
-    cameraUtils.start();
-
-    // Render Loop
-    const animate = () => {
-      requestAnimationFrame(animate);
-      renderer.render(scene, camera);
-    };
-    animate();
-
-    return () => {
-      cameraUtils.stop();
-      faceMesh.close();
-      renderer.dispose();
-      geometry.dispose();
-    };
-  }, [riggingData]);
-
-  return (
-    <div className="relative w-full h-full bg-black overflow-hidden">
-      {/* Hidden processing video */}
-      <video 
-        ref={videoRef} 
-        className="absolute top-0 left-0 w-px h-px opacity-0" 
-        playsInline 
-        muted
-      />
-      
-      {/* 3D Viewport */}
-      <div ref={containerRef} className="w-full h-full flex items-center justify-center">
-        <canvas ref={canvasRef} className="block w-full h-full object-contain" />
-      </div>
-      
-      <div className="absolute bottom-8 left-8 text-neon-green/50 text-[10px] font-mono pointer-events-none">
-          <div>MODE: 3D_TOPO_WRAP</div>
-          <div>MESH: 468 VERTICES</div>
-      </div>
-    </div>
-  );
-};

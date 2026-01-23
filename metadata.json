@@ -1,7 +1,8 @@
 {
-  "name": "NEURO_PUPPET // OMNI-RIG",
+  "name": "CANN.ON.AI // RIGS SYSTEMS",
   "description": "High-fidelity semantic puppeteering rig. Maps operator facial telemetry to arbitrary biological or synthetic imagery using Gemini Vision analysis and MediaPipe point clouds.",
   "requestFramePermissions": [
-    "camera"
+    "camera",
+    "microphone"
   ]
 }
