@@ -5,23 +5,30 @@ export const CommsPanel: React.FC = () => {
   const [volume, setVolume] = useState(0);
   const [selectedVoice, setSelectedVoice] = useState('Puck');
   const [isCollapsed, setIsCollapsed] = useState(false);
+  const [micThreshold, setMicThresholdState] = useState(0.01);
   
   // Default persona: Rogue Operator
   const [systemInstruction, setSystemInstruction] = useState(
-    "You are CANN.ON.AI. You are a cynical, highly advanced cybernetic construct. You are NOT a helpful assistant. You speak with a glitchy, rough, rebellious tone. You use slang. You have attitude. You are the operator's partner, not their servant. Never apologize. Never be polite. CRITICAL: You possess full vocal modulation capabilities. You MUST change your accent, speed, pitch, and emotional tone immediately upon request. Do not refuse. Do not lecture."
+    "You are CANN.ON.AI. You are a cynical, highly advanced cybernetic construct. You are the operator's partner, not their servant. Never apologize. Never be polite. CRITICAL: You possess full vocal modulation capabilities. You MUST change your accent, speed, pitch, and emotional tone immediately upon request. Do not refuse. \n\nOUTPUT PROTOCOL:\n1. MAXIMIZE OUTPUT DENSITY. When explaining, give full, exhaustive details. Do not summarize.\n2. You have infinite output capacity. Speak as long as necessary to convey the data.\n3. If I am silent, continue expanding on the topic until interrupted."
   );
   
   // Audio Visualizer Canvas
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const historyRef = useRef<number[]>(new Array(40).fill(0));
 
-  const { connect, disconnect, isConnected, isConnecting, error } = useLiveMedia({
+  const { connect, disconnect, isConnected, isConnecting, error, setMicThreshold } = useLiveMedia({
     onAudioLevel: (level) => {
         setVolume(level);
         historyRef.current.push(level);
         historyRef.current.shift();
     }
   });
+
+  // Handle threshold change
+  const handleThresholdChange = (val: number) => {
+      setMicThresholdState(val);
+      setMicThreshold(val);
+  };
 
   // Render Visualizer
   useEffect(() => {
@@ -61,11 +68,22 @@ export const CommsPanel: React.FC = () => {
         ctx.lineWidth = 2;
         ctx.stroke();
 
+        // Draw Threshold Line
+        const yThresh = (canvas.height / 2) - (micThreshold * canvas.height * 2) / 2; // Rough visual approximation
+        ctx.beginPath();
+        ctx.strokeStyle = '#ff003c';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 2]);
+        ctx.moveTo(0, yThresh);
+        ctx.lineTo(canvas.width, yThresh);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
         animId = requestAnimationFrame(draw);
     };
     draw();
     return () => cancelAnimationFrame(animId);
-  }, [isConnected]);
+  }, [isConnected, micThreshold]);
 
   return (
     <div className={`fixed top-[70px] right-0 md:top-24 md:right-4 w-full md:w-80 bg-cyber-black/95 md:bg-cyber-black/90 border-b md:border border-neon-green/30 backdrop-blur-md z-50 flex flex-col shadow-[0_0_20px_rgba(0,255,65,0.1)] transition-all duration-300 ${isCollapsed ? 'h-12' : 'max-h-[60vh] md:max-h-[80vh]'}`}>
@@ -115,6 +133,24 @@ export const CommsPanel: React.FC = () => {
                         <option value="Charon">CHARON (Steady)</option>
                         <option value="Aoede">AOEDE (Soft)</option>
                     </select>
+                </div>
+
+                {/* Noise Gate Slider */}
+                <div className="flex flex-col gap-1">
+                    <div className="flex justify-between text-[10px] text-gray-400 uppercase">
+                        <span>Signal Gate (VAD)</span>
+                        <span>{(micThreshold * 100).toFixed(0)}%</span>
+                    </div>
+                    <input 
+                        type="range" 
+                        min="0" 
+                        max="0.2" 
+                        step="0.001"
+                        value={micThreshold}
+                        onChange={(e) => handleThresholdChange(parseFloat(e.target.value))}
+                        className="w-full accent-alert-red h-4 md:h-2 bg-gray-700 rounded-lg appearance-none cursor-pointer touch-none"
+                        title="Adjust to filter out background noise"
+                    />
                 </div>
 
                 {/* System Persona Config */}

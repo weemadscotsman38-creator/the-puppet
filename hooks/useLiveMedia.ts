@@ -17,11 +17,19 @@ export const useLiveMedia = ({ onAudioLevel }: UseLiveMediaProps) => {
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   
+  // VAD / Token Saving Refs
+  const thresholdRef = useRef<number>(0.01); // Default noise gate threshold
+  const silenceFramesRef = useRef<number>(0);
+  
   // Playback State
   const nextStartTimeRef = useRef<number>(0);
   
   // Session Ref
   const sessionRef = useRef<any>(null);
+
+  const setMicThreshold = useCallback((val: number) => {
+    thresholdRef.current = val;
+  }, []);
 
   const disconnect = useCallback(() => {
     if (sessionRef.current) {
@@ -110,25 +118,39 @@ export const useLiveMedia = ({ onAudioLevel }: UseLiveMediaProps) => {
                 processor.onaudioprocess = (e) => {
                     const inputData = e.inputBuffer.getChannelData(0);
                     
-                    // Metering
-                    if(onAudioLevel) {
-                        let sum = 0;
-                        for(let i=0; i<inputData.length; i+=100) sum += inputData[i] * inputData[i];
-                        onAudioLevel(Math.sqrt(sum / (inputData.length/100)));
+                    // Metering & RMS
+                    let sum = 0;
+                    for(let i=0; i<inputData.length; i+=100) sum += inputData[i] * inputData[i];
+                    const rms = Math.sqrt(sum / (inputData.length/100));
+
+                    if(onAudioLevel) onAudioLevel(rms);
+
+                    // VAD (Voice Activity Detection) to save tokens
+                    const isTalking = rms > thresholdRef.current;
+                    if (isTalking) {
+                        silenceFramesRef.current = 0;
+                    } else {
+                        silenceFramesRef.current++;
                     }
 
-                    // Convert to PCM Int16
-                    const pcmData = float32ToInt16(inputData);
-                    const base64Data = arrayBufferToBase64(pcmData.buffer);
+                    // Hangover: Keep mic open for ~1s (4 frames @ 4096/16k) after talking stops
+                    // This prevents cutting off the ends of words while saving tokens during long silences.
+                    const shouldSend = isTalking || silenceFramesRef.current < 4;
 
-                    sessionPromise.then(session => {
-                        session.sendRealtimeInput({
-                            media: {
-                                mimeType: 'audio/pcm;rate=16000',
-                                data: base64Data
-                            }
+                    if (shouldSend) {
+                        // Convert to PCM Int16
+                        const pcmData = float32ToInt16(inputData);
+                        const base64Data = arrayBufferToBase64(pcmData.buffer);
+
+                        sessionPromise.then(session => {
+                            session.sendRealtimeInput({
+                                media: {
+                                    mimeType: 'audio/pcm;rate=16000',
+                                    data: base64Data
+                                }
+                            });
                         });
-                    });
+                    }
                 };
 
                 source.connect(processor);
@@ -191,5 +213,5 @@ export const useLiveMedia = ({ onAudioLevel }: UseLiveMediaProps) => {
     }
   }, [disconnect, onAudioLevel]);
 
-  return { connect, disconnect, isConnected, isConnecting, error };
+  return { connect, disconnect, isConnected, isConnecting, error, setMicThreshold };
 };
